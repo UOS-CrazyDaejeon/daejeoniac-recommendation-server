@@ -30,14 +30,23 @@ import math
 import os
 import re
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from time import monotonic
 from typing import Any, Protocol, Sequence
 
 import networkx as nx
+
+from recommendation_api.latency import (
+    BackgroundCache,
+    env_float,
+    shared_openai_client,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -557,12 +566,7 @@ class OpenAITextEmbeddingProvider:
     def _get_client(self) -> Any:
         if self.client is not None:
             return self.client
-        try:
-            from openai import OpenAI
-        except ImportError as exc:
-            raise RuntimeError("openai 패키지가 설치되어 있지 않습니다") from exc
-        self.client = OpenAI()
-        return self.client
+        return shared_openai_client()
 
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         normalized_texts = [" ".join(str(text).split()) for text in texts]
@@ -604,7 +608,207 @@ class OpenAITextEmbeddingProvider:
         return [vectors_by_text[text] for text in normalized_texts]
 
 
-_EMBEDDING_PROVIDERS: dict[str, OpenAITextEmbeddingProvider] = {}
+# 후보마다 호출을 나눠 동시에 보내므로 작업자를 넉넉히 둔다.
+_LLM_CACHE = BackgroundCache(
+    "LLM scoring", max_workers=32, max_pending=128, max_items=5_000
+)
+_EMBEDDING_CACHE = BackgroundCache("Text embedding", max_items=200)
+
+
+# 임베딩을 GPT 평가와 동시에 진행하기 위한 작업자.
+_EMBEDDING_EXECUTOR = ThreadPoolExecutor(8, thread_name_prefix="embedding-score")
+
+
+def _llm_wait_seconds() -> float:
+    return env_float("LLM_WAIT_SECONDS", 8.0)
+
+
+def _llm_soft_wait_seconds() -> float:
+    return env_float("LLM_SOFT_WAIT_SECONDS", 0.85)
+
+
+def _embedding_wait_seconds() -> float:
+    return env_float("EMBEDDING_WAIT_SECONDS", 3.0)
+
+
+def _llm_candidate_limit() -> int:
+    """GPT가 평가할 후보 수. 최종 추천 수보다 작아지지 않게 한다."""
+    return max(
+        int(env_float("LLM_CANDIDATE_LIMIT", 8)), SIMILAR_TOP_K, NEXT_TOP_K
+    )
+
+
+def _service_tier_options() -> dict[str, str]:
+    tier = os.getenv("OPENAI_SERVICE_TIER", "").strip()
+    return {"service_tier": tier} if tier else {}
+
+
+def _score_each_candidate(
+    candidates: Sequence[dict[str, Any]],
+    id_field: str,
+    key_for: Callable[[dict[str, Any]], str],
+    score_one: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """후보마다 GPT를 동시에 호출하고, 추천할 만큼 모이면 늦는 호출은 기다리지 않는다.
+
+    기다리지 않은 호출도 백그라운드에서 끝나 캐시에 남으므로 다음 요청에 쓰인다.
+    """
+    started_at = monotonic()
+    deadline = started_at + _llm_wait_seconds()
+    required = min(max(SIMILAR_TOP_K, NEXT_TOP_K), len(candidates))
+    futures: dict[str, Future[Any]] = {}
+    for candidate in candidates:
+        place_id = str(candidate[id_field])
+        try:
+            futures[place_id] = _LLM_CACHE.submit(
+                key_for(candidate),
+                lambda candidate=candidate: _require_llm_scores(score_one(candidate)),
+            )
+        except TimeoutError as exc:
+            LOGGER.warning("LLM scoring skipped place_id=%s: %s", place_id, exc)
+
+    soft_deadline = min(started_at + _llm_soft_wait_seconds(), deadline)
+    done, pending = wait(
+        futures.values(), timeout=max(soft_deadline - monotonic(), 0)
+    )
+    while pending and monotonic() < deadline:
+        if sum(future.exception() is None for future in done) >= required:
+            break
+        newly_done, pending = wait(
+            pending,
+            timeout=max(deadline - monotonic(), 0),
+            return_when=FIRST_COMPLETED,
+        )
+        done |= newly_done
+
+    scores: dict[str, Any] = {}
+    for place_id, future in futures.items():
+        if future not in done:
+            LOGGER.info("LLM scoring still running place_id=%s; not waiting", place_id)
+        elif future.exception() is not None:
+            LOGGER.warning(
+                "LLM scoring unavailable place_id=%s: %s",
+                place_id,
+                future.exception(),
+            )
+        else:
+            scores.update(future.result())
+    return scores
+
+
+def _cache_key(*parts: Any) -> str:
+    return json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str)
+
+
+class DeadlineEmbeddingProvider:
+    """임베딩을 제한 시간까지만 기다린다. 늦으면 호출부가 태그 점수를 쓴다."""
+
+    def __init__(self, provider: EmbeddingProvider, model: str) -> None:
+        self.provider = provider
+        self.model = model
+
+    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        texts = list(texts)
+        return _EMBEDDING_CACHE.get(
+            _cache_key(self.model, texts),
+            lambda: self.provider.embed_texts(texts),
+            _embedding_wait_seconds(),
+        )
+
+
+# 함께 들어온 후보 구성에 따라 달라지는 값이라 캐시 키에서 제외한다.
+_SET_DEPENDENT_FIELDS = {
+    "base_score",
+    "ppr_score",
+    "pre_rank_score",
+    "semantic_similarity_score",
+    "semantic_similarity_source",
+}
+
+
+class ParallelTransitionScorer:
+    """후보별 GPT 전이 평가를 동시에 실행한다. GPT 결과가 추천 수보다 적을 때만 규칙 기반으로 채운다."""
+
+    def __init__(self, scorer: OpenAITransitionScorer) -> None:
+        self.scorer = scorer
+
+    def score_candidates(
+        self,
+        context: TransitionContext,
+        candidates: list[dict[str, Any]],
+    ) -> dict[str, TransitionScore]:
+        def key_for(candidate: dict[str, Any]) -> str:
+            # 분 단위 시각까지 넣으면 캐시가 재사용되지 않아 시간대까지만 구분한다.
+            return _cache_key(
+                "transition",
+                self.scorer.model,
+                _extract_hour(context.current_time),
+                context.weather,
+                context.user_preferences,
+                context.current_place,
+                context.recent_places[-4:],
+                {
+                    name: value
+                    for name, value in candidate.items()
+                    if name not in _SET_DEPENDENT_FIELDS
+                },
+            )
+
+        scores = _score_each_candidate(
+            candidates,
+            "place_id",
+            key_for,
+            lambda candidate: self.scorer.score_candidates(context, [candidate]),
+        )
+        if len(scores) >= min(NEXT_TOP_K, len(candidates)):
+            return scores
+        fallback = _rename_score_source(
+            self.scorer.fallback.score_candidates(context, candidates),
+            "heuristic_fallback",
+        )
+        return {**fallback, **scores}
+
+
+class ParallelSimilarityScorer:
+    """후보별 GPT 유사도 평가를 동시에 실행한다. GPT 결과가 추천 수보다 적을 때만 규칙 기반으로 채운다."""
+
+    def __init__(self, scorer: OpenAISimilarityScorer) -> None:
+        self.scorer = scorer
+
+    def score_candidates(
+        self,
+        current_place: dict[str, Any],
+        candidates: list[dict[str, Any]],
+    ) -> dict[str, SimilarityScore]:
+        scores = _score_each_candidate(
+            candidates,
+            "id",
+            lambda candidate: _cache_key(
+                "similarity", self.scorer.model, current_place, candidate
+            ),
+            lambda candidate: self.scorer.score_candidates(
+                current_place, [candidate]
+            ),
+        )
+        if len(scores) >= min(SIMILAR_TOP_K, len(candidates)):
+            return scores
+        fallback = {
+            place_id: replace(score, source="heuristic_fallback")
+            for place_id, score in self.scorer.fallback.score_candidates(
+                current_place, candidates
+            ).items()
+        }
+        return {**fallback, **scores}
+
+
+def _require_llm_scores(scores: dict[str, Any]) -> dict[str, Any]:
+    """LLM이 실패해 대체 점수만 돌아온 결과는 캐시에 남기지 않는다."""
+    if not any(score.source == "openai" for score in scores.values()):
+        raise RuntimeError("LLM returned no usable scores")
+    return scores
+
+
+_EMBEDDING_PROVIDERS: dict[str, DeadlineEmbeddingProvider] = {}
 _EMBEDDING_PROVIDERS_LOCK = Lock()
 
 
@@ -785,24 +989,23 @@ class OpenAITransitionScorer:
         client: Any | None = None,
         model: str = DEFAULT_OPENAI_MODEL,
         fallback: TransitionScorer | None = None,
-        max_output_tokens: int = 3_000,
-        reasoning_effort: str = "minimal",
+        max_output_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.client = client
         self.model = model
         self.fallback = fallback or HeuristicTransitionScorer()
-        self.max_output_tokens = max_output_tokens
-        self.reasoning_effort = reasoning_effort
+        self.max_output_tokens = max_output_tokens or int(
+            env_float("OPENAI_MAX_OUTPUT_TOKENS", 8_000)
+        )
+        self.reasoning_effort = reasoning_effort or os.getenv(
+            "OPENAI_REASONING_EFFORT", "minimal"
+        )
 
     def _get_client(self) -> Any:
         if self.client is not None:
             return self.client
-        try:
-            from openai import OpenAI
-        except ImportError as exc:
-            raise RuntimeError("openai 패키지가 설치되어 있지 않습니다") from exc
-        self.client = OpenAI()
-        return self.client
+        return shared_openai_client()
 
     def score_candidates(
         self,
@@ -838,13 +1041,11 @@ class OpenAITransitionScorer:
                         "properties": {
                             "place_id": {"type": "string"},
                             "transition_score": {"type": "number"},
-                            "reason": {"type": "string"},
                             "recommendation_reason": {"type": "string"},
                         },
                         "required": [
                             "place_id",
                             "transition_score",
-                            "reason",
                             "recommendation_reason",
                         ],
                         "additionalProperties": False,
@@ -866,12 +1067,11 @@ class OpenAITransitionScorer:
             "현재 문맥에서 각 후보가 실제로 자연스러운지 개별적으로 판단하라. "
             "후보의 기본 점수는 참고 정보일 뿐 다시 산술 계산하지 마라. "
             "입력에 없는 장소나 사실을 만들지 말고 모든 입력 후보를 정확히 한 번씩 반환하라. "
-            "reason과 recommendation_reason은 반드시 한국어의 '~기 좋은 장소' 형식으로 작성하고 "
+            "recommendation_reason은 반드시 한국어의 '~기 좋은 장소' 형식으로 작성하고 "
             "마지막 단어를 반드시 '장소'로 끝내라. "
             "예시는 '사진 찍기 좋은 장소', '저녁 산책하기 좋은 장소', '휴식하기 좋은 장소'다. "
             "'한밭종합운동장으로 가벼운 산책 연계'처럼 메모형 표현이나 문장 종결형(요, 합니다, 입니다), "
-            "마침표, 느낌표를 사용하지 마라. reason은 내부 판단용, recommendation_reason은 사용자 표시용이지만 "
-            "둘 다 같은 형식을 지켜라."
+            "마침표, 느낌표를 사용하지 마라."
         )
 
         try:
@@ -891,6 +1091,7 @@ class OpenAITransitionScorer:
                 max_output_tokens=self.max_output_tokens,
                 reasoning={"effort": self.reasoning_effort},
                 store=False,
+                **_service_tier_options(),
             )
             output_text = str(getattr(response, "output_text", "") or "").strip()
             if not output_text:
@@ -920,13 +1121,14 @@ class OpenAITransitionScorer:
             except (TypeError, ValueError):
                 continue
             fallback_score = fallback_scores[place_id]
-            reason = _activity_recommendation_phrase(
-                item.get("reason"),
-                fallback_score.reason,
-            )
+            # 같은 형식의 문구를 두 번 쓰게 하면 출력이 길어져 응답이 느려진다.
             recommendation_reason = str(
                 item.get("recommendation_reason", "")
             ).strip()
+            reason = _activity_recommendation_phrase(
+                recommendation_reason,
+                fallback_score.reason,
+            )
             results[place_id] = TransitionScore(
                 score=score,
                 reason=reason,
@@ -988,24 +1190,23 @@ class OpenAISimilarityScorer:
         client: Any | None = None,
         model: str = DEFAULT_OPENAI_MODEL,
         fallback: SimilarityScorer | None = None,
-        max_output_tokens: int = 3_000,
-        reasoning_effort: str = "minimal",
+        max_output_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.client = client
         self.model = model
         self.fallback = fallback or HeuristicSimilarityScorer()
-        self.max_output_tokens = max_output_tokens
-        self.reasoning_effort = reasoning_effort
+        self.max_output_tokens = max_output_tokens or int(
+            env_float("OPENAI_MAX_OUTPUT_TOKENS", 8_000)
+        )
+        self.reasoning_effort = reasoning_effort or os.getenv(
+            "OPENAI_REASONING_EFFORT", "minimal"
+        )
 
     def _get_client(self) -> Any:
         if self.client is not None:
             return self.client
-        try:
-            from openai import OpenAI
-        except ImportError as exc:
-            raise RuntimeError("openai 패키지가 설치되어 있지 않습니다") from exc
-        self.client = OpenAI()
-        return self.client
+        return shared_openai_client()
 
     def score_candidates(
         self,
@@ -1084,6 +1285,7 @@ class OpenAISimilarityScorer:
                 max_output_tokens=self.max_output_tokens,
                 reasoning={"effort": self.reasoning_effort},
                 store=False,
+                **_service_tier_options(),
             )
             output_text = str(getattr(response, "output_text", "") or "").strip()
             if not output_text:
@@ -1281,9 +1483,12 @@ def create_default_text_embedding_provider(
     with _EMBEDDING_PROVIDERS_LOCK:
         provider = _EMBEDDING_PROVIDERS.get(selected_model)
         if provider is None:
-            provider = OpenAITextEmbeddingProvider(
+            provider = DeadlineEmbeddingProvider(
+                OpenAITextEmbeddingProvider(
+                    model=selected_model,
+                    cache_size=cache_size,
+                ),
                 model=selected_model,
-                cache_size=cache_size,
             )
             _EMBEDDING_PROVIDERS[selected_model] = provider
         return provider
@@ -1343,9 +1548,11 @@ def create_default_transition_scorer(
         LOGGER.warning("USE_LLM is enabled but OPENAI_API_KEY is missing")
         return fallback
 
-    return OpenAITransitionScorer(
-        model=model or os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
-        fallback=fallback,
+    return ParallelTransitionScorer(
+        OpenAITransitionScorer(
+            model=model or os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
+            fallback=fallback,
+        )
     )
 
 
@@ -1373,9 +1580,11 @@ def create_default_similarity_scorer(
         LOGGER.warning("USE_LLM is enabled but OPENAI_API_KEY is missing")
         return fallback
 
-    return OpenAISimilarityScorer(
-        model=model or os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
-        fallback=fallback,
+    return ParallelSimilarityScorer(
+        OpenAISimilarityScorer(
+            model=model or os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
+            fallback=fallback,
+        )
     )
 
 
@@ -1645,30 +1854,36 @@ def recommend_next_places_hybrid(
         recent_places=recent_places,
         current_place=current_place,
     )
-    embedding_similarity_scores = compute_recent_embedding_similarity_scores(
+    embedding_future = _EMBEDDING_EXECUTOR.submit(
+        compute_recent_embedding_similarity_scores,
         graph=graph,
         selected_history=selected_history,
         embedding_provider=embedding_provider,
         recent_places=recent_places,
         current_place=current_place,
     )
-    if embedding_similarity_scores:
-        semantic_similarity_scores = embedding_similarity_scores
-        semantic_similarity_source = "text_embedding"
-    else:
-        semantic_similarity_scores = tag_similarity_scores
-        semantic_similarity_source = "tag_cosine_fallback"
-    candidates, base_scores, normalized_ppr = preselect_candidates(
-        graph=graph,
-        static_scores=static_scores,
-        ppr_scores=ppr_scores,
-        selected_history=selected_history,
-        semantic_similarity_scores=semantic_similarity_scores,
-        semantic_similarity_source=semantic_similarity_source,
-        limit=max(llm_candidate_limit, top_k),
-        base_weights=base_weights,
-        max_congestion=max_congestion,
-        max_monthly_visitors=max_monthly_visitors,
+
+    def rank_candidates(
+        semantic_scores: dict[str, float], source: str, limit: int
+    ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, float]]:
+        return preselect_candidates(
+            graph=graph,
+            static_scores=static_scores,
+            ppr_scores=ppr_scores,
+            selected_history=selected_history,
+            semantic_similarity_scores=semantic_scores,
+            semantic_similarity_source=source,
+            limit=limit,
+            base_weights=base_weights,
+            max_congestion=max_congestion,
+            max_monthly_visitors=max_monthly_visitors,
+        )
+
+    # 임베딩을 기다리지 않고 태그 점수로 후보를 추려 GPT 평가를 바로 시작한다.
+    candidates, base_scores, normalized_ppr = rank_candidates(
+        tag_similarity_scores,
+        "tag_cosine_fallback",
+        max(llm_candidate_limit, top_k),
     )
     if not candidates:
         return []
@@ -1700,6 +1915,22 @@ def recommend_next_places_hybrid(
             current_place=current_place,
         )
         transition_scores = transition_scorer.score_candidates(context, candidates)
+        if len(transition_scores) >= top_k:
+            # 추천할 만큼 평가됐으면 평가가 끝난 후보 안에서만 고른다.
+            candidates = [
+                candidate
+                for candidate in candidates
+                if candidate["place_id"] in transition_scores
+            ]
+
+    # GPT가 평가한 후보는 유지하고, 최종 점수에는 임베딩 유사도를 반영한다.
+    embedding_similarity_scores = embedding_future.result()
+    if embedding_similarity_scores:
+        evaluated_ids = {candidate["place_id"] for candidate in candidates}
+        ranked, base_scores, normalized_ppr = rank_candidates(
+            embedding_similarity_scores, "text_embedding", graph.number_of_nodes()
+        )
+        candidates = [row for row in ranked if row["place_id"] in evaluated_ids]
 
     results: list[dict[str, Any]] = []
     for candidate in candidates:
@@ -2029,12 +2260,36 @@ def recommend_similar_places_with_scorer(
         for candidate in candidates
         if str(candidate["id"]) not in excluded
     ]
-    scores = scorer.score_candidates(current_place, eligible_candidates)
-    embedding_scores = compute_pairwise_embedding_similarity_scores(
+    # 임베딩을 기다리지 않고 GPT 평가를 바로 시작하도록 카테고리·태그·설명·거리
+    # 점수로 후보를 추린다. 전체 시간은 두 호출 중 느린 쪽만큼만 걸린다.
+    limit = max(_llm_candidate_limit(), top_k)
+    if len(eligible_candidates) > limit:
+        selected_ids = {
+            str(row["place_id"])
+            for row in recommend_similar_places(
+                current_place, eligible_candidates, top_k=limit
+            )
+        }
+        eligible_candidates = [
+            candidate
+            for candidate in eligible_candidates
+            if str(candidate["id"]) in selected_ids
+        ]
+    embedding_future = _EMBEDDING_EXECUTOR.submit(
+        compute_pairwise_embedding_similarity_scores,
         current_place,
         eligible_candidates,
         embedding_provider,
     )
+    scores = scorer.score_candidates(current_place, eligible_candidates)
+    if len(scores) >= top_k:
+        # 추천할 만큼 평가됐으면 평가가 끝난 후보 안에서만 고른다.
+        eligible_candidates = [
+            candidate
+            for candidate in eligible_candidates
+            if str(candidate["id"]) in scores
+        ]
+    embedding_scores = embedding_future.result()
 
     results: list[dict[str, Any]] = []
     for candidate in eligible_candidates:
@@ -2293,7 +2548,7 @@ def process_spring_next_places_request(
         weather=request["context"].get("weather"),
         current_place=_normalize_place_text(current_place),
         top_k=NEXT_TOP_K,
-        llm_candidate_limit=len(eligible_candidates),
+        llm_candidate_limit=_llm_candidate_limit(),
     )
 
     candidate_ids = {str(candidate["id"]) for candidate in eligible_candidates}

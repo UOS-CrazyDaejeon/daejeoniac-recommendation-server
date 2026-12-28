@@ -27,6 +27,7 @@ from recommendation_api.face_mosaic_s3 import (
     load_s3_face_image,
     store_s3_mosaic_image,
 )
+from recommendation_api.latency import shared_openai_client
 from recommendation_api.natural_search import search_places_by_tags
 from recommendation_api.natural_search import (
     SearchKeywordExtractor,
@@ -120,6 +121,10 @@ app = FastAPI(
         },
     ],
 )
+
+# 첫 요청이 SDK 로딩 시간을 부담하지 않도록 서버 시작 시 미리 준비한다.
+if os.environ.get("OPENAI_API_KEY"):
+    shared_openai_client()
 
 RECOMMENDATION_ERROR_RESPONSES = {
     400: {"description": "추천 요청 데이터 오류"},
