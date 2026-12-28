@@ -16,6 +16,11 @@ from recommend_llm import (
     clamp,
     cosine_similarity,
 )
+from recommendation_api.latency import (
+    BackgroundCache,
+    env_float,
+    shared_openai_client,
+)
 
 
 # Uvicorn 실행 환경에서 자연어 검색 처리 로그가 access log와 함께 보이게 한다.
@@ -151,12 +156,7 @@ class OpenAISearchKeywordExtractor:
     def _get_client(self) -> Any:
         if self.client is not None:
             return self.client
-        try:
-            from openai import OpenAI
-        except ImportError as exc:
-            raise RuntimeError("openai 패키지가 설치되어 있지 않습니다") from exc
-        self.client = OpenAI()
-        return self.client
+        return shared_openai_client()
 
     def extract_keywords(self, query: str) -> list[str]:
         schema = {
@@ -213,7 +213,24 @@ class OpenAISearchKeywordExtractor:
         return keywords[:5]
 
 
-_SEARCH_KEYWORD_EXTRACTORS: dict[str, OpenAISearchKeywordExtractor] = {}
+_KEYWORD_CACHE = BackgroundCache("Search keyword extraction")
+
+
+class DeadlineSearchKeywordExtractor:
+    """검색어 추출을 제한 시간까지만 기다린다. 늦으면 호출부가 규칙 기반을 쓴다."""
+
+    def __init__(self, extractor: OpenAISearchKeywordExtractor) -> None:
+        self.extractor = extractor
+
+    def extract_keywords(self, query: str) -> list[str]:
+        return _KEYWORD_CACHE.get(
+            f"{self.extractor.model}:{' '.join(query.split())}",
+            lambda: self.extractor.extract_keywords(query),
+            env_float("LLM_WAIT_SECONDS", 8.0),
+        )
+
+
+_SEARCH_KEYWORD_EXTRACTORS: dict[str, DeadlineSearchKeywordExtractor] = {}
 _SEARCH_KEYWORD_EXTRACTORS_LOCK = Lock()
 
 
@@ -249,7 +266,9 @@ def create_default_search_keyword_extractor(
     with _SEARCH_KEYWORD_EXTRACTORS_LOCK:
         extractor = _SEARCH_KEYWORD_EXTRACTORS.get(selected_model)
         if extractor is None:
-            extractor = OpenAISearchKeywordExtractor(model=selected_model)
+            extractor = DeadlineSearchKeywordExtractor(
+                OpenAISearchKeywordExtractor(model=selected_model)
+            )
             _SEARCH_KEYWORD_EXTRACTORS[selected_model] = extractor
         return extractor
 
